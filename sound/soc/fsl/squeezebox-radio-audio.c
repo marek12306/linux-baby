@@ -40,6 +40,15 @@
 #define SQUEEZEBOX_HP_BUTTON_PRESSED	BIT(5)
 #define SQUEEZEBOX_LINEIN_DEBOUNCE	(HZ / 2)
 
+/*
+ * The speaker amplifier pops when it is unmuted less than about 300 ms
+ * after it leaves shutdown, also with the codec outputs already powered.
+ * Listening tests on 2026-12-04, unmute delay after shutdown released:
+ * 2 ms (the legacy delay, imx/baby-tlv320aic3104.c:249-251), 100 ms and
+ * 200 ms popped, 300 ms and 400 ms did not.
+ */
+#define SQUEEZEBOX_PA_UNMUTE_DELAY	msecs_to_jiffies(400)
+
 struct squeezebox_audio {
 	struct snd_soc_card card;
 	struct snd_soc_dai_link link;
@@ -50,6 +59,8 @@ struct squeezebox_audio {
 	struct gpio_desc *pa_mute;
 	struct gpio_desc *linein_detect;
 	struct clk *mclk;
+	/* Unmutes the amplifier SQUEEZEBOX_PA_UNMUTE_DELAY after power-up. */
+	struct delayed_work pa_unmute_work;
 	struct snd_soc_component *codec_component;
 	unsigned int endpoint;
 
@@ -373,6 +384,19 @@ static const struct snd_kcontrol_new squeezebox_controls[] = {
 };
 
 
+static void squeezebox_pa_unmute_work(struct work_struct *work)
+{
+	struct squeezebox_audio *audio =
+		container_of(to_delayed_work(work), struct squeezebox_audio,
+			     pa_unmute_work);
+
+	gpiod_set_value_cansleep(audio->pa_mute, 0);
+}
+
+/*
+ * The unmute is deferred to a work item so that neither DAPM nor a control
+ * write that powers the speaker up (Endpoint) waits for it.
+ */
 static int squeezebox_pa_event(struct snd_soc_dapm_widget *widget,
 			       struct snd_kcontrol *kcontrol, int event)
 {
@@ -382,10 +406,11 @@ static int squeezebox_pa_event(struct snd_soc_dapm_widget *widget,
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		gpiod_set_value_cansleep(audio->pa_shutdown, 1);
-		usleep_range(2000, 2500);
-		gpiod_set_value_cansleep(audio->pa_mute, 0);
+		queue_delayed_work(system_freezable_wq, &audio->pa_unmute_work,
+				   SQUEEZEBOX_PA_UNMUTE_DELAY);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
+		cancel_delayed_work_sync(&audio->pa_unmute_work);
 		gpiod_set_value_cansleep(audio->pa_mute, 1);
 		usleep_range(2000, 2500);
 		gpiod_set_value_cansleep(audio->pa_shutdown, 0);
@@ -483,6 +508,17 @@ static int squeezebox_init(struct snd_soc_pcm_runtime *rtd)
 	if (ret < 0)
 		return ret;
 	ret = snd_soc_component_update_bits(component, RADC_VOL, 0x7f, 0);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * Legacy output driver pop reduction: 50 ms power-on delay and 4 ms
+	 * ramp-up steps (codecs/tlv320aic3104.c:1333-1336).  aic3x leaves 0,
+	 * which switches the codec outputs on in one step: with it, powering
+	 * the speaker up gave a sharper pop.
+	 */
+	ret = snd_soc_component_write(component, HPOUT_POP_REDUCTION,
+				      (5 << 4) | (3 << 2));
 
 	return ret < 0 ? ret : 0;
 }
@@ -615,6 +651,7 @@ static int squeezebox_audio_probe(struct platform_device *pdev)
 	 */
 	INIT_DELAYED_WORK(&audio->hp_work, squeezebox_hp_work);
 	INIT_DELAYED_WORK(&audio->linein_work, squeezebox_linein_work);
+	INIT_DELAYED_WORK(&audio->pa_unmute_work, squeezebox_pa_unmute_work);
 	audio->linein_irq = gpiod_to_irq(audio->linein_detect);
 	if (audio->linein_irq < 0)
 		return dev_err_probe(dev, audio->linein_irq,
